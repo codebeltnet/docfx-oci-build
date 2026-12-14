@@ -99,7 +99,8 @@ if ($signingConfig.HasExplicitSigning) {
         -DocfxConfigPath $docfxConfigPath `
         -SigningConfig $signingConfig `
         -WorkspaceRoot $workspaceRoot `
-        -FrameworkViewsEnabled $frameworkViewsEnabled
+        -FrameworkViewsEnabled $frameworkViewsEnabled `
+        -ValidateSigningKeys
 }
 
 $docfxRoot = Split-Path -Parent $docfxConfigPath

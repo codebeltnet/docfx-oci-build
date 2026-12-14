@@ -310,6 +310,10 @@ server {
 
         $state.MsbuildProperties.TargetFrameworks = ''
         $state.MsbuildProperties.TargetFramework = 'net10.0'
+        # Simulate CI=true evaluating SignAssembly=true with an absent key on an unsigned v1 caller.
+        $state.MsbuildProperties.SignAssembly = 'true'
+        $state.MsbuildProperties.SkipSignAssembly = 'false'
+        $state.MsbuildProperties.AssemblyOriginatorKeyFile = Join-Path $workspace 'not-downloaded.snk'
         Set-Content -LiteralPath "$workspace/.docfx/docfx.json" -Value '{"metadata":[{"src":[{"src":"../src","files":["App/App.csproj"]}],"dest":"api"}],"build":{"postProcessors":["ExtractSearchIndex"]}}'
         $singleLayer = New-TarBytes -Entries (New-ValidSiteFiles -IncludeSearch -SingleView)
         New-OciArchive -Path $archivePath -Platforms @(

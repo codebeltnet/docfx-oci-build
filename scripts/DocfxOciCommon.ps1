@@ -228,7 +228,9 @@ function Get-EvaluatedDocfxProjects {
         [Parameter(Mandatory)]
         [string]$WorkspaceRoot,
 
-        [bool]$FrameworkViewsEnabled = $false
+        [bool]$FrameworkViewsEnabled = $false,
+
+        [switch]$ValidateSigningKeys
     )
 
     $projects = @(Get-DocfxMetadataProjects -DocfxConfigPath $DocfxConfigPath -SigningOverrides $SigningConfig.Overrides)
@@ -276,20 +278,22 @@ function Get-EvaluatedDocfxProjects {
         }
 
         $resolvedKey = $null
-        if ($hasEvalSign -and $evalSign) {
-            $rawKey = [string]$evaluated['AssemblyOriginatorKeyFile']
+        $rawKey = [string]$evaluated['AssemblyOriginatorKeyFile']
+        if (-not [string]::IsNullOrWhiteSpace($rawKey)) {
+            $resolvedKey = [IO.Path]::GetFullPath($rawKey, (Split-Path -Parent $project.Path))
+            if (-not $keyPaths.Contains($resolvedKey)) {
+                $keyPaths.Add($resolvedKey)
+            }
+        }
+        if ($ValidateSigningKeys -and $hasEvalSign -and $evalSign) {
             if ([string]::IsNullOrWhiteSpace($rawKey)) {
                 throw "Assembly signing is enabled for '$($project.Path)', but AssemblyOriginatorKeyFile is not configured."
             }
-            $resolvedKey = [IO.Path]::GetFullPath($rawKey, (Split-Path -Parent $project.Path))
             if (-not (Test-Path -LiteralPath $resolvedKey -PathType Leaf) -or (Get-Item -LiteralPath $resolvedKey).Length -eq 0) {
                 throw "Strong-name signing key required by '$($project.Path)' was not found or is empty: $resolvedKey"
             }
             if ($FrameworkViewsEnabled -and -not (Test-PathInsideRoot -Root $WorkspaceRoot -Candidate $resolvedKey)) {
                 throw "Framework views require the signing key '$resolvedKey' to reside inside the checked-out workspace."
-            }
-            if (-not $keyPaths.Contains($resolvedKey)) {
-                $keyPaths.Add($resolvedKey)
             }
         }
 
