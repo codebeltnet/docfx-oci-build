@@ -336,6 +336,13 @@ Describe 'DocFX OCI action orchestration' {
 
         $state.MsbuildProperties.AssemblyOriginatorKeyFile = '/outside/outside.snk'
         { & $buildScript @parameters } | Should -Throw '*to reside inside the checked-out workspace*'
+
+        # Issue 1: Relative AssemblyOriginatorKeyFile inside the checkout must succeed without signing-key-path.
+        New-Item -ItemType Directory -Path "$workspace/keys" -Force | Out-Null
+        Set-Content -LiteralPath "$workspace/keys/app.snk" -Value 'key-bytes'
+        $state.MsbuildProperties.AssemblyOriginatorKeyFile = '../../keys/app.snk'
+        & $buildScript @parameters
+        $parameters.OutputPath | Should -Exist
     }
 
     It 'rejects invalid DocFX metadata configurations and MSBuild evaluation errors' {

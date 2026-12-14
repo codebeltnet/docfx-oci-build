@@ -112,7 +112,9 @@ function Get-DocfxMetadataProjects {
         [Parameter(Mandatory)]
         [string]$DocfxConfigPath,
 
-        [System.Collections.IDictionary]$SigningOverrides = @{}
+        [System.Collections.IDictionary]$SigningOverrides = @{},
+
+        [switch]$RequireProjects
     )
 
     $docfxDir = Split-Path -Parent ([IO.Path]::GetFullPath($DocfxConfigPath))
@@ -194,7 +196,7 @@ function Get-DocfxMetadataProjects {
             }
         }
 
-        if ($groupMatched -eq 0) {
+        if ($RequireProjects -and $groupMatched -eq 0) {
             throw "No MSBuild projects matched DocFX metadata destination '$($group['dest'])'."
         }
     }
@@ -233,7 +235,7 @@ function Get-EvaluatedDocfxProjects {
         [switch]$ValidateSigningKeys
     )
 
-    $projects = @(Get-DocfxMetadataProjects -DocfxConfigPath $DocfxConfigPath -SigningOverrides $SigningConfig.Overrides)
+    $projects = @(Get-DocfxMetadataProjects -DocfxConfigPath $DocfxConfigPath -SigningOverrides $SigningConfig.Overrides -RequireProjects:$FrameworkViewsEnabled)
     $workspaceFull = [IO.Path]::GetFullPath($WorkspaceRoot)
     $evaluationsByPath = @{}
 
@@ -350,9 +352,12 @@ ConvertTo-Json -InputObject @{ Results = @($results) } -Depth 10
                 if ($normalizedKey.StartsWith('/docfx-source/', [StringComparison]::Ordinal)) {
                     $resolvedKey = [IO.Path]::GetFullPath((Join-Path $workspaceFull $normalizedKey.Substring('/docfx-source/'.Length)))
                     $keyInsideWorkspace = Test-PathInsideRoot -Root $workspaceFull -Candidate $resolvedKey
-                } else {
+                } elseif ($normalizedKey.StartsWith('/', [StringComparison]::Ordinal)) {
                     $resolvedKey = $rawKey
                     $keyInsideWorkspace = $false
+                } else {
+                    $resolvedKey = [IO.Path]::GetFullPath($normalizedKey, (Split-Path -Parent $project.Path))
+                    $keyInsideWorkspace = Test-PathInsideRoot -Root $workspaceFull -Candidate $resolvedKey
                 }
             } else {
                 $resolvedKey = [IO.Path]::GetFullPath($rawKey, (Split-Path -Parent $project.Path))

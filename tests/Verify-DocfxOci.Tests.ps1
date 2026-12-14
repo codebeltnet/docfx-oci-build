@@ -315,6 +315,11 @@ server {
         )
         & $verifyScript -ArchivePath $archivePath -WorkspaceRoot $workspace -DocfxConfig '.docfx/docfx.json' -FrameworkViews 'false' -VerifyRunActions 'false'
 
+        # Issue 2: Legacy docfx.json referencing a solution or assembly (no .csproj) must pass verification.
+        Set-Content -LiteralPath "$workspace/App.sln" -Value ''
+        Set-Content -LiteralPath "$workspace/.docfx/legacy-sln.json" -Value '{"metadata":[{"src":[{"src":"..","files":["App.sln"]}],"dest":"api"}]}'
+        & $verifyScript -ArchivePath $archivePath -WorkspaceRoot $workspace -DocfxConfig '.docfx/legacy-sln.json' -FrameworkViews 'false' -VerifyRunActions 'false'
+
         $state.MsbuildProperties.TargetFrameworks = ''
         $state.MsbuildProperties.TargetFramework = 'net10.0'
         # Simulate CI=true evaluating SignAssembly=true with an absent key on an unsigned v1 caller.
