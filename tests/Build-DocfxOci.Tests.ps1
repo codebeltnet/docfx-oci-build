@@ -24,6 +24,17 @@ Describe 'DocFX OCI action orchestration' {
 
         function dotnet {
             $state.Calls.Add(($args -join ' '))
+            if ($args[0] -eq 'msbuild') {
+                $global:LASTEXITCODE = if ($state.Failure -eq 'msbuild') { 1 } else { 0 }
+                if ($global:LASTEXITCODE -eq 0) {
+                    if ($state.MsbuildRawOutput) {
+                        $state.MsbuildRawOutput
+                    } else {
+                        @{ Properties = $state.MsbuildProperties } | ConvertTo-Json -Depth 10
+                    }
+                }
+                return
+            }
             $global:LASTEXITCODE = if ($state.Failure -eq 'install') { 1 } else { 0 }
         }
 
@@ -41,8 +52,30 @@ Describe 'DocFX OCI action orchestration' {
         $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $workspace = Join-Path $root 'checkout'
         $runnerTemp = Join-Path $root 'temp'
-        New-Item -ItemType Directory -Force -Path "$workspace/.docfx", $runnerTemp | Out-Null
-        New-Item -ItemType File -Path "$workspace/.docfx/docfx.json", "$workspace/.docfx/Dockerfile.docfx" | Out-Null
+        New-Item -ItemType Directory -Force -Path "$workspace/.docfx", "$workspace/src/App", $runnerTemp | Out-Null
+        Set-Content -LiteralPath "$workspace/src/App/App.csproj" -Value '<Project />'
+        $docfxJsonContent = @'
+{
+  "metadata": [
+    {
+      "src": [
+        {
+          "src": "../src",
+          "files": ["./App/**.csproj"],
+          "exclude": ["**/Excluded.csproj"]
+        }
+      ],
+      "dest": "api",
+      "properties": {
+        "SignAssembly": "false",
+        "SkipSignAssembly": "true"
+      }
+    }
+  ]
+}
+'@
+        Set-Content -LiteralPath "$workspace/.docfx/docfx.json" -Value $docfxJsonContent
+        New-Item -ItemType File -Path "$workspace/.docfx/Dockerfile.docfx" | Out-Null
         $parameters = @{
             Version = '8.4.3-rc.1'
             Revision = $revision
@@ -52,7 +85,19 @@ Describe 'DocFX OCI action orchestration' {
             Platforms = ' linux/amd64, ,linux/arm64 '
             FrameworkViews = 'true'
         }
-        $state = @{ Failure = ''; Revision = $revision; Calls = [Collections.Generic.List[string]]::new() }
+        $state = @{
+            Failure = ''
+            Revision = $revision
+            Calls = [Collections.Generic.List[string]]::new()
+            MsbuildRawOutput = $null
+            MsbuildProperties = @{
+                TargetFrameworks = 'net11.0;net10.0'
+                TargetFramework = ''
+                SignAssembly = 'false'
+                SkipSignAssembly = 'true'
+                AssemblyOriginatorKeyFile = ''
+            }
+        }
         $previousRunnerTemp = $env:RUNNER_TEMP
         $previousGithubOutput = $env:GITHUB_OUTPUT
         $previousPath = $env:PATH
@@ -175,5 +220,141 @@ Describe 'DocFX OCI action orchestration' {
         { & $buildScript @parameters } | Should -Throw
         $parameters.OutputPath | Should -Not -Exist
         "$($parameters.OutputPath).sha256" | Should -Not -Exist
+    }
+
+    It 'passes explicit signing properties in framework-view mode without mutating docfx.json' {
+        $keyPath = Join-Path $workspace 'test.snk'
+        Set-Content -LiteralPath $keyPath -Value 'key-bytes'
+        $beforeConfig = Get-Content -LiteralPath "$workspace/.docfx/docfx.json" -Raw
+        $state.MsbuildProperties = @{
+            TargetFrameworks = 'net11.0;net10.0'
+            TargetFramework = ''
+            SignAssembly = 'true'
+            SkipSignAssembly = 'false'
+            AssemblyOriginatorKeyFile = $keyPath
+        }
+        $parameters.SignAssembly = 'true'
+        $parameters.SkipSignAssembly = 'false'
+        $parameters.SigningKeyPath = 'test.snk'
+        & $buildScript @parameters
+        $calls = $state.Calls -join "`n"
+        $calls | Should -Match '--env DOCFX_SIGN_ASSEMBLY=true'
+        $calls | Should -Match '--env DOCFX_SKIP_SIGN_ASSEMBLY=false'
+        $calls | Should -Match '--env DOCFX_SIGNING_KEY_REL=test\.snk'
+        (Get-Content -LiteralPath "$workspace/.docfx/docfx.json" -Raw) | Should -BeExactly $beforeConfig
+    }
+
+    It 'supports unsigned framework-view and legacy builds with explicit signing properties' {
+        $beforeConfig = Get-Content -LiteralPath "$workspace/.docfx/docfx.json" -Raw
+        $parameters.SignAssembly = 'false'
+        & $buildScript @parameters
+        ($state.Calls -join "`n") | Should -Match '--env DOCFX_SIGN_ASSEMBLY=false --env DOCFX_SKIP_SIGN_ASSEMBLY=true'
+        (Get-Content -LiteralPath "$workspace/.docfx/docfx.json" -Raw) | Should -BeExactly $beforeConfig
+
+        $state.Calls.Clear()
+        $parameters.OutputPath = Join-Path $root 'unsigned-explicit.tar'
+        $parameters.SkipSignAssembly = 'true'
+        & $buildScript @parameters
+        ($state.Calls -join "`n") | Should -Match '--env DOCFX_SIGN_ASSEMBLY=false --env DOCFX_SKIP_SIGN_ASSEMBLY=true'
+        $parameters.Remove('SkipSignAssembly')
+
+        $state.Calls.Clear()
+        $keyPath = Join-Path $root 'outside.snk'
+        Set-Content -LiteralPath $keyPath -Value 'key-bytes'
+        $state.MsbuildProperties = @{
+            TargetFrameworks = ''
+            TargetFramework = 'net10.0'
+            SignAssembly = 'true'
+            SkipSignAssembly = 'false'
+            AssemblyOriginatorKeyFile = $keyPath
+        }
+        $parameters.FrameworkViews = 'false'
+        $parameters.OutputPath = Join-Path $root 'legacy-signed.tar'
+        $parameters.SignAssembly = 'true'
+        $parameters.SigningKeyPath = $keyPath
+        & $buildScript @parameters
+        ($state.Calls -join "`n") | Should -Match ([regex]::Escape("--property SignAssembly=true;SkipSignAssembly=false;AssemblyOriginatorKeyFile=$keyPath"))
+        (Get-Content -LiteralPath "$workspace/.docfx/docfx.json" -Raw) | Should -BeExactly $beforeConfig
+    }
+
+    It 'supports SkipSignAssembly-only overrides for true and false' {
+        $parameters.SkipSignAssembly = 'true'
+        & $buildScript @parameters
+        ($state.Calls -join "`n") | Should -Match '--env DOCFX_SIGN_ASSEMBLY=false --env DOCFX_SKIP_SIGN_ASSEMBLY=true'
+
+        $state.Calls.Clear()
+        $parameters.OutputPath = Join-Path $root 'skip-false.tar'
+        $parameters.SkipSignAssembly = 'false'
+        & $buildScript @parameters
+        ($state.Calls -join "`n") | Should -Match '--env DOCFX_SKIP_SIGN_ASSEMBLY=false'
+    }
+
+    It 'rejects invalid or contradictory signing inputs before starting Docker' -ForEach @(
+        @{ extra = @{ SignAssembly = 'maybe' }; error = "*Set sign-assembly to 'true' or 'false'*" }
+        @{ extra = @{ SkipSignAssembly = 'maybe' }; error = "*Set skip-sign-assembly to 'true' or 'false'*" }
+        @{ extra = @{ SignAssembly = 'true'; SkipSignAssembly = 'true' }; error = '*Contradictory signing configuration*' }
+        @{ extra = @{ SignAssembly = 'false'; SigningKeyPath = 'test.snk' }; error = '*Contradictory signing configuration*' }
+        @{ extra = @{ SkipSignAssembly = 'true'; SigningKeyPath = 'test.snk' }; error = '*Contradictory signing configuration*' }
+        @{ extra = @{ SignAssembly = 'true'; SigningKeyPath = 'missing.snk' }; error = '*was not found or is empty*' }
+    ) {
+        foreach ($kv in $extra.GetEnumerator()) { $parameters[$kv.Key] = $kv.Value }
+        { & $buildScript @parameters } | Should -Throw $error
+        $state.Calls.Count | Should -Be 0
+    }
+
+    It 'rejects signing keys outside workspace or missing/contradictory MSBuild signing metadata' {
+        $outsideKey = Join-Path $root 'outside.snk'
+        Set-Content -LiteralPath $outsideKey -Value 'key-bytes'
+        $parameters.SignAssembly = 'true'
+        $parameters.SigningKeyPath = $outsideKey
+        { & $buildScript @parameters } | Should -Throw '*signing-key-path inside the checked-out workspace*'
+
+        $parameters.Remove('SigningKeyPath')
+        $state.MsbuildProperties = @{
+            TargetFrameworks = 'net10.0'
+            TargetFramework = ''
+            SignAssembly = 'true'
+            SkipSignAssembly = 'true'
+            AssemblyOriginatorKeyFile = ''
+        }
+        { & $buildScript @parameters } | Should -Throw '*Contradictory signing configuration evaluated*'
+
+        $state.MsbuildProperties.SkipSignAssembly = 'false'
+        { & $buildScript @parameters } | Should -Throw '*AssemblyOriginatorKeyFile is not configured*'
+
+        $state.MsbuildProperties.AssemblyOriginatorKeyFile = Join-Path $workspace 'absent.snk'
+        { & $buildScript @parameters } | Should -Throw '*was not found or is empty*'
+
+        $state.MsbuildProperties.AssemblyOriginatorKeyFile = $outsideKey
+        { & $buildScript @parameters } | Should -Throw '*to reside inside the checked-out workspace*'
+    }
+
+    It 'rejects invalid DocFX metadata configurations and MSBuild evaluation errors' {
+        $parameters.SignAssembly = 'false'
+        Set-Content -LiteralPath "$workspace/src/App/Excluded.csproj" -Value '<Project />'
+        Set-Content -LiteralPath "$workspace/src/App/Other.csproj" -Value '<Project />'
+
+        $state.Failure = 'msbuild'
+        { & $buildScript @parameters } | Should -Throw '*MSBuild evaluation failed*'
+        $state.Failure = ''
+
+        $state.MsbuildRawOutput = 'not json output'
+        { & $buildScript @parameters } | Should -Throw '*did not return evaluation JSON*'
+        $state.MsbuildRawOutput = $null
+
+        Set-Content -LiteralPath "$workspace/.docfx/docfx.json" -Value '{}'
+        { & $buildScript @parameters } | Should -Throw '*does not define a metadata section*'
+
+        Set-Content -LiteralPath "$workspace/.docfx/docfx.json" -Value '{"metadata":[]}'
+        { & $buildScript @parameters } | Should -Throw '*has an empty metadata section*'
+
+        Set-Content -LiteralPath "$workspace/.docfx/docfx.json" -Value '{"metadata":[{"src":["ignored",{"src":"../missing","files":["*.csproj"]},{"files":[]},{"files":["*.csproj"]}],"dest":"api"}]}'
+        { & $buildScript @parameters } | Should -Throw '*No MSBuild projects matched*'
+
+        $parameters.Remove('SignAssembly')
+        $parameters.SigningKeyPath = 'test.snk'
+        Set-Content -LiteralPath (Join-Path $workspace 'test.snk') -Value 'key-bytes'
+        Set-Content -LiteralPath "$workspace/.docfx/docfx.json" -Value '{"metadata":[{"src":[{"src":"../src","files":["App/App.csproj"]}],"dest":"api","properties":{"SignAssembly":"true","SkipSignAssembly":"true"}}]}'
+        { & $buildScript @parameters } | Should -Throw '*Contradictory signing configuration in DocFX metadata properties*'
     }
 }
