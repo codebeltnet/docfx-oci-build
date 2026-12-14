@@ -41,6 +41,14 @@ with:
   framework-views: false
   # Comma-separated target platform list for the OCI image.
   platforms: linux/amd64,linux/arm64
+  # Optional MSBuild SignAssembly property ('true' or 'false') without mutating docfx.json.
+  sign-assembly: ''
+  # Optional MSBuild SkipSignAssembly property ('true' or 'false') without mutating docfx.json.
+  skip-sign-assembly: ''
+  # Optional workspace-relative strong-name key (.snk) for metadata compilation (never packaged).
+  signing-key-path: ''
+  # Verify run-action assets in the OCI archive ('auto', 'true', or 'false').
+  verify-run-actions: auto
 ```
 
 ### Outputs
@@ -57,7 +65,35 @@ outputs:
 
 The caller must check out the requested source SHA, install the .NET 10 SDK or newer, and provide any signing key required by the repository's source projects. The action fails immediately with an explicit diagnostic when the SDK is missing. The runner needs PowerShell 7, Docker Engine and Buildx with Linux-container support. Legacy builds install the CLI selected by `docfx-version` on the runner and run standard `docfx metadata` with DocFX and MSBuild managing restores. They retain access to the runner's NuGet configuration and credential providers.
 
-The OCI archive is validated by `codebeltnet/oci-artifact-verify@v1` before the action returns any outputs. Use a fresh output path for each build. Persist and promote that same verified documentation archive and detached checksum in your release workflow.
+The OCI archive is validated by `codebeltnet/oci-artifact-verify@v1` and `scripts/verify-docfx-oci.ps1` before the action returns any outputs. Use a fresh output path for each build. Persist and promote that same verified documentation archive and detached checksum in your release workflow.
+
+### Explicit metadata signing
+
+Pass `sign-assembly`, `skip-sign-assembly`, and optionally `signing-key-path` instead of mutating `.docfx/docfx.json` in consumer workflows:
+
+```yaml
+- uses: codebeltnet/docfx-oci-build@v1
+  with:
+    version: ${{ needs.release_preflight.outputs.version }}
+    revision: ${{ needs.release_preflight.outputs.commit-sha }}
+    output-path: ${{ runner.temp }}/docfx.oci.tar
+    framework-views: true
+    sign-assembly: 'true'
+    skip-sign-assembly: 'false'
+    signing-key-path: aws.snk
+```
+
+The action validates signing-key availability and rejects contradictory signing properties (`sign-assembly: 'true'` with `skip-sign-assembly: 'true'`, or `signing-key-path` when signing is disabled) before starting Docker. The authored `docfx.json` is never mutated, and OCI verification rejects any runtime image layer containing `.snk` or configured signing key files.
+
+### Shared archive content verification
+
+After `codebeltnet/oci-artifact-verify@v1` validates the archive checksum, OCI index digest, version/revision annotations, and platform coverage, `scripts/verify-docfx-oci.ps1` verifies the exported archive layers across every required platform:
+
+- Rejects any packaged private signing keys (`.snk` or configured key files).
+- For `framework-views: true`, evaluates the MSBuild projects documented by `docfx-config` to discover the expected target frameworks (independent of `IsSourceProject` or `IsTestProject` conventions), rejects an empty expected framework inventory, verifies `framework-views.json` and per-view assets (`xrefmap.yml`, optional `index.json`, rendered HTML), and verifies NGINX framework-view routing in `etc/nginx/conf.d/default.conf`.
+- When `run-actions.manifest.json` exists alongside `docfx-config` (or `verify-run-actions: 'true'`), verifies `public/run-actions.js` and every expected `run-actions/<id>/<transport>.ps1` script in every platform manifest.
+
+Rendering and browser-layout validation remain DocFX's responsibility.
 
 ## Framework views
 

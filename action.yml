@@ -29,16 +29,32 @@ inputs:
     description: Comma-separated target platform list for the OCI image.
     required: false
     default: linux/amd64,linux/arm64
+  sign-assembly:
+    description: Optional MSBuild SignAssembly property ('true' or 'false') applied to DocFX metadata without mutating docfx.json.
+    required: false
+    default: ''
+  skip-sign-assembly:
+    description: Optional MSBuild SkipSignAssembly property ('true' or 'false') applied to DocFX metadata without mutating docfx.json.
+    required: false
+    default: ''
+  signing-key-path:
+    description: Optional workspace-relative path to the strong-name signing key (.snk) for DocFX metadata compilation. Never packaged into runtime images.
+    required: false
+    default: ''
+  verify-run-actions:
+    description: Verify run-action assets in the OCI archive ('auto', 'true', or 'false'). Defaults to 'auto', which verifies when run-actions.manifest.json exists alongside docfx-config.
+    required: false
+    default: auto
 outputs:
   archive-path:
     description: Absolute path to the verified OCI archive.
-    value: ${{ steps.verify.outcome == 'success' && steps.verify.outputs.digest && steps.build.outputs.archive-path || '' }}
+    value: ${{ steps.verify.outcome == 'success' && steps.verify-content.outcome == 'success' && steps.verify.outputs.digest && steps.build.outputs.archive-path || '' }}
   checksum-path:
     description: Absolute path to the archive SHA-256 file.
-    value: ${{ steps.verify.outcome == 'success' && steps.verify.outputs.digest && steps.build.outputs.checksum-path || '' }}
+    value: ${{ steps.verify.outcome == 'success' && steps.verify-content.outcome == 'success' && steps.verify.outputs.digest && steps.build.outputs.checksum-path || '' }}
   digest:
     description: SHA-256 digest of the embedded OCI image index.
-    value: ${{ steps.verify.outcome == 'success' && steps.verify.outputs.digest || '' }}
+    value: ${{ steps.verify.outcome == 'success' && steps.verify-content.outcome == 'success' && steps.verify.outputs.digest || '' }}
 runs:
   using: composite
   steps:
@@ -94,8 +110,11 @@ runs:
         DOCFX_VERSION: ${{ inputs.docfx-version }}
         FRAMEWORK_VIEWS: ${{ inputs.framework-views }}
         PLATFORMS: ${{ inputs.platforms }}
+        SIGN_ASSEMBLY: ${{ inputs.sign-assembly }}
+        SKIP_SIGN_ASSEMBLY: ${{ inputs.skip-sign-assembly }}
+        SIGNING_KEY_PATH: ${{ inputs.signing-key-path }}
       run: |
-        & "$env:ACTION_PATH/scripts/build-docfx-oci.ps1" -Version $env:RELEASE_VERSION -Revision $env:RELEASE_REVISION -OutputPath $env:OUTPUT_PATH -WorkspaceRoot $env:WORKSPACE_ROOT -DocfxConfig $env:DOCFX_CONFIG -Dockerfile $env:DOCKERFILE -DocfxVersion $env:DOCFX_VERSION -Platforms $env:PLATFORMS -FrameworkViews $env:FRAMEWORK_VIEWS
+        & "$env:ACTION_PATH/scripts/build-docfx-oci.ps1" -Version $env:RELEASE_VERSION -Revision $env:RELEASE_REVISION -OutputPath $env:OUTPUT_PATH -WorkspaceRoot $env:WORKSPACE_ROOT -DocfxConfig $env:DOCFX_CONFIG -Dockerfile $env:DOCKERFILE -DocfxVersion $env:DOCFX_VERSION -Platforms $env:PLATFORMS -FrameworkViews $env:FRAMEWORK_VIEWS -SignAssembly $env:SIGN_ASSEMBLY -SkipSignAssembly $env:SKIP_SIGN_ASSEMBLY -SigningKeyPath $env:SIGNING_KEY_PATH
 
     - id: verify
       name: Verify the newly built OCI artifact
@@ -106,8 +125,25 @@ runs:
         version: ${{ inputs.version }}
         revision: ${{ inputs.revision }}
 
+    - id: verify-content
+      name: Verify DocFX archive contents, frameworks, routing and run-actions
+      shell: pwsh
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        WORKSPACE_ROOT: ${{ github.workspace }}
+        ARCHIVE_PATH: ${{ steps.build.outputs.archive-path }}
+        DOCFX_CONFIG: ${{ inputs.docfx-config }}
+        PLATFORMS: ${{ inputs.platforms }}
+        FRAMEWORK_VIEWS: ${{ inputs.framework-views }}
+        SIGN_ASSEMBLY: ${{ inputs.sign-assembly }}
+        SKIP_SIGN_ASSEMBLY: ${{ inputs.skip-sign-assembly }}
+        SIGNING_KEY_PATH: ${{ inputs.signing-key-path }}
+        VERIFY_RUN_ACTIONS: ${{ inputs.verify-run-actions }}
+      run: |
+        & "$env:ACTION_PATH/scripts/verify-docfx-oci.ps1" -ArchivePath $env:ARCHIVE_PATH -WorkspaceRoot $env:WORKSPACE_ROOT -DocfxConfig $env:DOCFX_CONFIG -Platforms $env:PLATFORMS -FrameworkViews $env:FRAMEWORK_VIEWS -SignAssembly $env:SIGN_ASSEMBLY -SkipSignAssembly $env:SKIP_SIGN_ASSEMBLY -SigningKeyPath $env:SIGNING_KEY_PATH -VerifyRunActions $env:VERIFY_RUN_ACTIONS
+
     - name: Remove unverified artifacts on verification failure
-      if: ${{ always() && steps.build.outcome == 'success' && (steps.verify.outcome != 'success' || !steps.verify.outputs.digest) }}
+      if: ${{ always() && steps.build.outcome == 'success' && (steps.verify.outcome != 'success' || !steps.verify.outputs.digest || steps.verify-content.outcome != 'success') }}
       shell: pwsh
       env:
         ARCHIVE_PATH: ${{ steps.build.outputs.archive-path }}

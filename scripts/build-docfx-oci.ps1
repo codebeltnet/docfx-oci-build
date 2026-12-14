@@ -22,11 +22,18 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Platforms,
 
-    [string]$FrameworkViews = 'false'
+    [string]$FrameworkViews = 'false',
+
+    [string]$SignAssembly = '',
+
+    [string]$SkipSignAssembly = '',
+
+    [string]$SigningKeyPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+. "$PSScriptRoot/DocfxOciCommon.ps1"
 $frameworkViewsEnabled = $false
 if (![bool]::TryParse($FrameworkViews, [ref] $frameworkViewsEnabled)) {
     throw "Set framework-views to 'true' or 'false'."
@@ -75,9 +82,25 @@ if (!$bundledPackaging -and -not (Test-Path -LiteralPath $dockerfilePath -PathTy
 
 if ($frameworkViewsEnabled) {
     $configRelative = [IO.Path]::GetRelativePath($workspaceRoot, $docfxConfigPath).Replace('\', '/')
-    if ([IO.Path]::IsPathRooted($configRelative) -or $configRelative -eq '..' -or $configRelative.StartsWith('../')) {
+    if (-not (Test-PathInsideRoot -Root $workspaceRoot -Candidate $docfxConfigPath)) {
         throw 'Framework views require docfx-config inside the checked-out workspace.'
     }
+}
+
+$signingConfig = Resolve-SigningConfiguration `
+    -SignAssembly $SignAssembly `
+    -SkipSignAssembly $SkipSignAssembly `
+    -SigningKeyPath $SigningKeyPath `
+    -WorkspaceRoot $workspaceRoot `
+    -FrameworkViewsEnabled $frameworkViewsEnabled
+
+if ($signingConfig.HasExplicitSigning) {
+    $null = Get-EvaluatedDocfxProjects `
+        -DocfxConfigPath $docfxConfigPath `
+        -SigningConfig $signingConfig `
+        -WorkspaceRoot $workspaceRoot `
+        -FrameworkViewsEnabled $frameworkViewsEnabled `
+        -ValidateSigningKeys
 }
 
 $docfxRoot = Split-Path -Parent $docfxConfigPath
@@ -127,13 +150,32 @@ $PSNativeCommandUseErrorActionPreference = $true
 New-Item -ItemType Directory -Path /tmp/workspace | Out-Null
 & /bin/cp -R /docfx-source/. /tmp/workspace
 Set-Location /tmp/workspace
-
+if ($env:DOCFX_SIGN_ASSEMBLY -or $env:DOCFX_SKIP_SIGN_ASSEMBLY -or $env:DOCFX_SIGNING_KEY_REL) {
+    $cfg = Get-Content -LiteralPath $env:DOCFX_CONFIG -Raw | ConvertFrom-Json -AsHashtable
+    foreach ($group in @($cfg['metadata'])) {
+        if (-not $group['properties']) { $group['properties'] = [ordered]@{} }
+        if ($env:DOCFX_SIGN_ASSEMBLY) { $group['properties']['SignAssembly'] = $env:DOCFX_SIGN_ASSEMBLY }
+        if ($env:DOCFX_SKIP_SIGN_ASSEMBLY) { $group['properties']['SkipSignAssembly'] = $env:DOCFX_SKIP_SIGN_ASSEMBLY }
+        if ($env:DOCFX_SIGNING_KEY_REL) { $group['properties']['AssemblyOriginatorKeyFile'] = "/tmp/workspace/$env:DOCFX_SIGNING_KEY_REL" }
+    }
+    ConvertTo-Json -InputObject $cfg -Depth 100 | Set-Content -LiteralPath $env:DOCFX_CONFIG -Encoding utf8NoBOM
+}
 & /opt/docfx/framework-views/Build-DocfxFrameworkViews.ps1 -DocfxConfig $env:DOCFX_CONFIG -OutputRoot /tmp/docfx-output
 exit $LASTEXITCODE
 '@
-        $engineContainer = & docker create --pull always --mount "type=bind,source=$workspaceRoot,target=/docfx-source,readonly" `
-            --env "DOCFX_CONFIG=$configRelative" --entrypoint pwsh `
-            -- $builderImage -NoProfile -NonInteractive -Command $containerCommand
+        $createArguments = [Collections.Generic.List[string]]::new()
+        $createArguments.AddRange([string[]]@('create', '--pull', 'always', '--mount', "type=bind,source=$workspaceRoot,target=/docfx-source,readonly", '--env', "DOCFX_CONFIG=$configRelative"))
+        if ($signingConfig.Overrides.Contains('SignAssembly')) {
+            $createArguments.AddRange([string[]]@('--env', "DOCFX_SIGN_ASSEMBLY=$($signingConfig.Overrides['SignAssembly'])"))
+        }
+        if ($signingConfig.Overrides.Contains('SkipSignAssembly')) {
+            $createArguments.AddRange([string[]]@('--env', "DOCFX_SKIP_SIGN_ASSEMBLY=$($signingConfig.Overrides['SkipSignAssembly'])"))
+        }
+        if ($signingConfig.KeyRelativePath) {
+            $createArguments.AddRange([string[]]@('--env', "DOCFX_SIGNING_KEY_REL=$($signingConfig.KeyRelativePath)"))
+        }
+        $createArguments.AddRange([string[]]@('--entrypoint', 'pwsh', '--', $builderImage, '-NoProfile', '-NonInteractive', '-Command', $containerCommand))
+        $engineContainer = & docker @createArguments
         if ($LASTEXITCODE -ne 0) {
             throw "Could not create a container from DocFX builder image '$builderImage'. Confirm the upstream release has published this tag and the runner can pull it from Docker Hub."
         }
@@ -165,7 +207,18 @@ exit $LASTEXITCODE
         $locationPushed = $true
         Write-Host 'Generating legacy DocFX metadata.'
         $legacyMetadataStarted = $true
-        & docfx metadata $docfxConfigName
+        $metadataArguments = @('metadata', $docfxConfigName)
+        $legacyProperties = [Collections.Generic.List[string]]::new()
+        foreach ($entry in $signingConfig.Overrides.GetEnumerator()) {
+            $legacyProperties.Add("$($entry.Key)=$($entry.Value)")
+        }
+        if ($signingConfig.KeyFullPath) {
+            $legacyProperties.Add("AssemblyOriginatorKeyFile=$($signingConfig.KeyFullPath)")
+        }
+        if ($legacyProperties.Count -gt 0) {
+            $metadataArguments += @('--property', ($legacyProperties -join ';'))
+        }
+        & docfx @metadataArguments
         if ($LASTEXITCODE -ne 0) {
             throw "DocFX metadata generation failed with exit code $LASTEXITCODE."
         }

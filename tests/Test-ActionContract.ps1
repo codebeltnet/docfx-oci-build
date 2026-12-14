@@ -35,16 +35,18 @@ Assert-Contains -Text $actionText -Expected "Install .NET 10 or newer before inv
 Assert-Contains -Text $actionText -Expected "[int]`$Matches.major -ge 10" -Message 'The action must accept compatible SDKs that are newer than .NET 10.'
 Assert-Contains -Text $actionText -Expected 'uses: codebeltnet/oci-artifact-verify@v1' -Message 'The action must continue validating the built OCI artifact.'
 Assert-DoesNotContain -Text $actionText -Unexpected 'install-dotnet:' -Message 'The action must not pass an install-dotnet toggle to nested actions.'
-foreach ($inputName in 'version', 'revision', 'output-path', 'docfx-config', 'dockerfile', 'docfx-version', 'framework-views', 'platforms') {
+foreach ($inputName in 'version', 'revision', 'output-path', 'docfx-config', 'dockerfile', 'docfx-version', 'framework-views', 'platforms', 'sign-assembly', 'skip-sign-assembly', 'signing-key-path', 'verify-run-actions') {
   Assert-Contains -Text $actionText -Expected ('${{ inputs.' + $inputName + ' }}') -Message "The action must consume its '$inputName' input."
 }
 
-$outputCondition = 'value: ${{ steps.verify.outcome == ''success'' && steps.verify.outputs.digest'
+$outputCondition = 'value: ${{ steps.verify.outcome == ''success'' && steps.verify-content.outcome == ''success'' && steps.verify.outputs.digest'
 Assert-Contains $actionText "$outputCondition && steps.build.outputs.archive-path || '' }}" 'The archive output must depend on verification.'
 Assert-Contains $actionText "$outputCondition && steps.build.outputs.checksum-path || '' }}" 'The checksum output must depend on verification.'
 Assert-Contains $actionText "$outputCondition || '' }}" 'The digest output must depend on verification.'
 Assert-Contains -Text $actionText -Expected 'archive-path: ${{ steps.build.outputs.archive-path }}' -Message 'Verification must use the archive produced by the build.'
 Assert-Contains -Text $actionText -Expected 'checksum-path: ${{ steps.build.outputs.checksum-path }}' -Message 'Verification must use the checksum produced by the build.'
+Assert-Contains -Text $actionText -Expected 'scripts/verify-docfx-oci.ps1' -Message 'The action must run shared DocFX OCI content verification.'
+Assert-Contains -Text $actionText -Expected "steps.verify-content.outcome != 'success'" -Message 'Cleanup must remove unverified artifacts when content verification fails.'
 Assert-DoesNotContain -Text $actionText -Unexpected 'docfx-engine-revision' -Message 'The action must use the conventional builder image.'
 Assert-Contains -Text $readmeText -Expected 'install the .NET 10 SDK or newer' -Message 'The README must document the explicit SDK prerequisite.'
 Assert-Contains -Text $readmeText -Expected 'fails immediately with an explicit diagnostic' -Message 'The README must describe the fail-fast prerequisite behavior.'

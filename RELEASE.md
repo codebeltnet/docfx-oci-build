@@ -1,3 +1,10 @@
+# v1.2.0 finalization
+
+Additive signing and shared OCI archive verification capabilities preserve full backward compatibility with v1 callers:
+
+- Optional `sign-assembly`, `skip-sign-assembly`, and `signing-key-path` inputs pass MSBuild signing properties through both framework-view and legacy metadata paths without mutating authored `.docfx/docfx.json` files. Contradictory signing settings and missing or empty signing keys fail fast before Docker runs.
+- Shared archive verification (`scripts/verify-docfx-oci.ps1`) runs after `codebeltnet/oci-artifact-verify@v1` to inspect per-platform layers for leaked private signing keys, MSBuild-evaluated target framework coverage (independent of `IsSourceProject` or `IsTestProject` conventions), `framework-views.json` and NGINX routing integrity, and run-action assets (`verify-run-actions`, defaulting to `auto`).
+
 # v1.1.0 finalization
 
 Framework views use the stable major-version tag `codebeltnet/docfx:2` with `--pull always`. Codebelt's upstream promotion makes compatible builder updates available without an action release. Set `framework-views: true` to use the upstream generator and its bundled NGINX Dockerfile with `.docfx/docfx.json`. Consumers can supply their own Dockerfile. The legacy path retains its independently configurable DocFX CLI.
