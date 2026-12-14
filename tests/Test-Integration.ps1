@@ -9,7 +9,10 @@ param(
     [string]$OutputPath,
 
     [string]$ConsumerRoot,
-    [string]$VerifierPath
+    [string]$VerifierPath,
+    [string]$SignAssembly = '',
+    [string]$SkipSignAssembly = '',
+    [string]$SigningKeyPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -112,6 +115,9 @@ try {
         $parameters.FrameworkViews = 'false'
         $parameters.DocfxConfig = '.docfx/legacy.json'
     }
+    if ($SignAssembly) { $parameters.SignAssembly = $SignAssembly }
+    if ($SkipSignAssembly) { $parameters.SkipSignAssembly = $SkipSignAssembly }
+    if ($SigningKeyPath) { $parameters.SigningKeyPath = $SigningKeyPath }
     $env:RUNNER_TEMP = Join-Path $scratch 'staging'
     $env:GITHUB_OUTPUT = if ($previousGithubOutput) { $previousGithubOutput } else { Join-Path $scratch 'outputs' }
     New-Item -ItemType Directory -Path $env:RUNNER_TEMP -Force | Out-Null
@@ -146,6 +152,15 @@ try {
             & dotnet run --file $VerifierPath -- $parameters.OutputPath "$($parameters.OutputPath).sha256" $testVersion $consumerRevision
             if ($LASTEXITCODE -ne 0) { throw 'Codebelt OCI artifact verification failed.' }
         }
+        & "$PSScriptRoot/../scripts/verify-docfx-oci.ps1" `
+            -ArchivePath $parameters.OutputPath `
+            -WorkspaceRoot $ConsumerRoot `
+            -DocfxConfig $parameters.DocfxConfig `
+            -Platforms $parameters.Platforms `
+            -FrameworkViews $parameters.FrameworkViews `
+            -SignAssembly $SignAssembly `
+            -SkipSignAssembly $SkipSignAssembly `
+            -SigningKeyPath $SigningKeyPath
         Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value @("version=$testVersion", "revision=$consumerRevision") -Encoding utf8
     }
     Write-Host "Completed integration scenario $Scenario."
