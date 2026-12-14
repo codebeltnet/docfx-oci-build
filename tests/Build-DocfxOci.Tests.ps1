@@ -14,6 +14,15 @@ Describe 'DocFX OCI action orchestration' {
             $global:LASTEXITCODE = if ($operation -eq $state.Failure) { 1 } else { 0 }
             switch ($operation) {
                 'create' { if (!$global:LASTEXITCODE) { 'test-container' } }
+                'run' {
+                    if (!$global:LASTEXITCODE) {
+                        if ($state.MsbuildRawOutput) {
+                            $state.MsbuildRawOutput
+                        } else {
+                            @{ Results = @(@{ rel = 'src/App/App.csproj'; Properties = $state.MsbuildProperties }) } | ConvertTo-Json -Depth 10
+                        }
+                    }
+                }
                 'buildx build' {
                     if ($state.Failure -ne 'no archive') {
                         Set-Content -LiteralPath $parameters.OutputPath -Value 'test archive'
@@ -231,7 +240,7 @@ Describe 'DocFX OCI action orchestration' {
             TargetFramework = ''
             SignAssembly = 'true'
             SkipSignAssembly = 'false'
-            AssemblyOriginatorKeyFile = $keyPath
+            AssemblyOriginatorKeyFile = '/docfx-source/test.snk'
         }
         $parameters.SignAssembly = 'true'
         $parameters.SkipSignAssembly = 'false'
@@ -322,10 +331,10 @@ Describe 'DocFX OCI action orchestration' {
         $state.MsbuildProperties.SkipSignAssembly = 'false'
         { & $buildScript @parameters } | Should -Throw '*AssemblyOriginatorKeyFile is not configured*'
 
-        $state.MsbuildProperties.AssemblyOriginatorKeyFile = Join-Path $workspace 'absent.snk'
+        $state.MsbuildProperties.AssemblyOriginatorKeyFile = '/docfx-source/absent.snk'
         { & $buildScript @parameters } | Should -Throw '*was not found or is empty*'
 
-        $state.MsbuildProperties.AssemblyOriginatorKeyFile = $outsideKey
+        $state.MsbuildProperties.AssemblyOriginatorKeyFile = '/outside/outside.snk'
         { & $buildScript @parameters } | Should -Throw '*to reside inside the checked-out workspace*'
     }
 
@@ -334,6 +343,11 @@ Describe 'DocFX OCI action orchestration' {
         Set-Content -LiteralPath "$workspace/src/App/Excluded.csproj" -Value '<Project />'
         Set-Content -LiteralPath "$workspace/src/App/Other.csproj" -Value '<Project />'
 
+        $state.Failure = 'run'
+        { & $buildScript @parameters } | Should -Throw '*MSBuild evaluation failed in builder image*'
+        $state.Failure = ''
+
+        $parameters.FrameworkViews = 'false'
         $state.Failure = 'msbuild'
         { & $buildScript @parameters } | Should -Throw '*MSBuild evaluation failed*'
         $state.Failure = ''
@@ -341,6 +355,13 @@ Describe 'DocFX OCI action orchestration' {
         $state.MsbuildRawOutput = 'not json output'
         { & $buildScript @parameters } | Should -Throw '*did not return evaluation JSON*'
         $state.MsbuildRawOutput = $null
+        $parameters.FrameworkViews = 'true'
+
+        $outsideProjDir = Join-Path $root 'external-src'
+        New-Item -ItemType Directory -Path $outsideProjDir -Force | Out-Null
+        Set-Content -LiteralPath "$outsideProjDir/Ext.csproj" -Value '<Project />'
+        Set-Content -LiteralPath "$workspace/.docfx/docfx.json" -Value '{"metadata":[{"src":[{"src":"../../external-src","files":["Ext.csproj"]}],"dest":"api"}]}'
+        { & $buildScript @parameters } | Should -Throw '*inside the checked-out workspace*'
 
         Set-Content -LiteralPath "$workspace/.docfx/docfx.json" -Value '{}'
         { & $buildScript @parameters } | Should -Throw '*does not define a metadata section*'

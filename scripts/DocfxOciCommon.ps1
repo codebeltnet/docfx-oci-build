@@ -234,28 +234,92 @@ function Get-EvaluatedDocfxProjects {
     )
 
     $projects = @(Get-DocfxMetadataProjects -DocfxConfigPath $DocfxConfigPath -SigningOverrides $SigningConfig.Overrides)
+    $workspaceFull = [IO.Path]::GetFullPath($WorkspaceRoot)
+    $evaluationsByPath = @{}
+
+    if ($FrameworkViewsEnabled) {
+        $specList = [Collections.Generic.List[hashtable]]::new()
+        foreach ($project in $projects) {
+            if (-not (Test-PathInsideRoot -Root $workspaceFull -Candidate $project.Path)) {
+                throw "Framework views require documented project '$($project.Path)' inside the checked-out workspace."
+            }
+            $relProject = [IO.Path]::GetRelativePath($workspaceFull, $project.Path).Replace('\', '/')
+            $props = [ordered]@{}
+            foreach ($entry in $project.Properties.GetEnumerator()) {
+                $props[$entry.Key] = $entry.Value
+            }
+            if ($SigningConfig.KeyRelativePath) {
+                $props['AssemblyOriginatorKeyFile'] = "/docfx-source/$($SigningConfig.KeyRelativePath)"
+            }
+            $specList.Add(@{ rel = $relProject; path = $project.Path; properties = $props })
+        }
+
+        $specJson = ConvertTo-Json -InputObject @($specList) -Depth 10 -Compress
+        $evalCommand = @'
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$items = @(ConvertFrom-Json -InputObject $env:DOCFX_EVAL_SPEC -AsHashtable)
+$results = foreach ($item in $items) {
+    $projPath = "/docfx-source/$($item['rel'])"
+    $msArgs = @('msbuild', $projPath, '-nologo', '-getProperty:TargetFrameworks,TargetFramework,SignAssembly,SkipSignAssembly,AssemblyOriginatorKeyFile')
+    foreach ($kv in $item['properties'].GetEnumerator()) {
+        $msArgs += "-p:$($kv.Key)=$($kv.Value)"
+    }
+    $out = @(& dotnet @msArgs 2>&1 | ForEach-Object { [string]$_ })
+    if ($LASTEXITCODE -ne 0) {
+        throw "MSBuild evaluation failed for '$projPath': $($out -join "`n")"
+    }
+    $text = ($out -join "`n").Replace("`r`n", "`n")
+    $m = [regex]::Match($text, '(?ms)^\{\n.*?^\}$')
+    if (-not $m.Success) {
+        throw "MSBuild did not return evaluation JSON for '$projPath'."
+    }
+    @{ rel = $item['rel']; Properties = ($m.Value | ConvertFrom-Json -AsHashtable)['Properties'] }
+}
+ConvertTo-Json -InputObject @{ Results = @($results) } -Depth 10
+'@
+        $containerOutput = @(& docker run --rm --mount "type=bind,source=$workspaceFull,target=/docfx-source,readonly" `
+            --env "DOCFX_EVAL_SPEC=$specJson" --entrypoint pwsh `
+            -- 'codebeltnet/docfx:2' -NoProfile -NonInteractive -Command $evalCommand 2>&1 | ForEach-Object { [string]$_ })
+        if ($LASTEXITCODE -ne 0) {
+            throw "MSBuild evaluation failed in builder image 'codebeltnet/docfx:2': $($containerOutput -join "`n")"
+        }
+        $parsedContainer = Read-MSBuildPropertyJson -Output $containerOutput -ProjectPath $DocfxConfigPath
+        foreach ($entry in @($parsedContainer['Results'])) {
+            $relKey = [string]$entry['rel']
+            $matched = $specList | Where-Object { $_.rel -ceq $relKey } | Select-Object -First 1
+            if ($matched) {
+                $evaluationsByPath[$matched.path] = $entry['Properties']
+            }
+        }
+    } else {
+        foreach ($project in $projects) {
+            $msbuildArgs = [Collections.Generic.List[string]]::new()
+            $msbuildArgs.Add('msbuild')
+            $msbuildArgs.Add($project.Path)
+            $msbuildArgs.Add('-nologo')
+            $msbuildArgs.Add('-getProperty:TargetFrameworks,TargetFramework,SignAssembly,SkipSignAssembly,AssemblyOriginatorKeyFile')
+            foreach ($entry in $project.Properties.GetEnumerator()) {
+                $msbuildArgs.Add("-p:$($entry.Key)=$($entry.Value)")
+            }
+            if ($SigningConfig.KeyFullPath) {
+                $msbuildArgs.Add("-p:AssemblyOriginatorKeyFile=$($SigningConfig.KeyFullPath)")
+            }
+
+            $evaluationOutput = @(& dotnet @msbuildArgs 2>&1 | ForEach-Object { [string]$_ })
+            if ($LASTEXITCODE -ne 0) {
+                throw "MSBuild evaluation failed for '$($project.Path)'."
+            }
+            $evaluationsByPath[$project.Path] = (Read-MSBuildPropertyJson -Output $evaluationOutput -ProjectPath $project.Path)['Properties']
+        }
+    }
+
     $tfms = [Collections.Generic.List[string]]::new()
     $keyPaths = [Collections.Generic.List[string]]::new()
     $evaluatedProjects = [Collections.Generic.List[hashtable]]::new()
 
     foreach ($project in $projects) {
-        $msbuildArgs = [Collections.Generic.List[string]]::new()
-        $msbuildArgs.Add('msbuild')
-        $msbuildArgs.Add($project.Path)
-        $msbuildArgs.Add('-nologo')
-        $msbuildArgs.Add('-getProperty:TargetFrameworks,TargetFramework,SignAssembly,SkipSignAssembly,AssemblyOriginatorKeyFile')
-        foreach ($entry in $project.Properties.GetEnumerator()) {
-            $msbuildArgs.Add("-p:$($entry.Key)=$($entry.Value)")
-        }
-        if ($SigningConfig.KeyFullPath) {
-            $msbuildArgs.Add("-p:AssemblyOriginatorKeyFile=$($SigningConfig.KeyFullPath)")
-        }
-
-        $evaluationOutput = @(& dotnet @msbuildArgs 2>&1 | ForEach-Object { [string]$_ })
-        if ($LASTEXITCODE -ne 0) {
-            throw "MSBuild evaluation failed for '$($project.Path)'."
-        }
-        $evaluated = (Read-MSBuildPropertyJson -Output $evaluationOutput -ProjectPath $project.Path)['Properties']
+        $evaluated = $evaluationsByPath[$project.Path]
 
         $rawTargets = if (-not [string]::IsNullOrWhiteSpace([string]$evaluated['TargetFramework'])) {
             [string]$evaluated['TargetFramework']
@@ -279,8 +343,20 @@ function Get-EvaluatedDocfxProjects {
 
         $resolvedKey = $null
         $rawKey = [string]$evaluated['AssemblyOriginatorKeyFile']
+        $keyInsideWorkspace = $true
         if (-not [string]::IsNullOrWhiteSpace($rawKey)) {
-            $resolvedKey = [IO.Path]::GetFullPath($rawKey, (Split-Path -Parent $project.Path))
+            if ($FrameworkViewsEnabled) {
+                $normalizedKey = $rawKey.Replace('\', '/')
+                if ($normalizedKey.StartsWith('/docfx-source/', [StringComparison]::Ordinal)) {
+                    $resolvedKey = [IO.Path]::GetFullPath((Join-Path $workspaceFull $normalizedKey.Substring('/docfx-source/'.Length)))
+                    $keyInsideWorkspace = Test-PathInsideRoot -Root $workspaceFull -Candidate $resolvedKey
+                } else {
+                    $resolvedKey = $rawKey
+                    $keyInsideWorkspace = $false
+                }
+            } else {
+                $resolvedKey = [IO.Path]::GetFullPath($rawKey, (Split-Path -Parent $project.Path))
+            }
             if (-not $keyPaths.Contains($resolvedKey)) {
                 $keyPaths.Add($resolvedKey)
             }
@@ -289,11 +365,11 @@ function Get-EvaluatedDocfxProjects {
             if ([string]::IsNullOrWhiteSpace($rawKey)) {
                 throw "Assembly signing is enabled for '$($project.Path)', but AssemblyOriginatorKeyFile is not configured."
             }
+            if ($FrameworkViewsEnabled -and -not $keyInsideWorkspace) {
+                throw "Framework views require the signing key '$resolvedKey' to reside inside the checked-out workspace."
+            }
             if (-not (Test-Path -LiteralPath $resolvedKey -PathType Leaf) -or (Get-Item -LiteralPath $resolvedKey).Length -eq 0) {
                 throw "Strong-name signing key required by '$($project.Path)' was not found or is empty: $resolvedKey"
-            }
-            if ($FrameworkViewsEnabled -and -not (Test-PathInsideRoot -Root $WorkspaceRoot -Candidate $resolvedKey)) {
-                throw "Framework views require the signing key '$resolvedKey' to reside inside the checked-out workspace."
             }
         }
 
