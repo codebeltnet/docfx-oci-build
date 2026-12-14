@@ -111,6 +111,10 @@ function Read-OciLayerFiles {
 
         [Parameter(Mandatory)]
         [AllowEmptyCollection()]
+        [Collections.Generic.HashSet[string]]$AllLayerFiles,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
         [hashtable]$FileContents,
 
         [Parameter(Mandatory)]
@@ -175,6 +179,7 @@ function Read-OciLayerFiles {
                 }
                 if ($entry.EntryType -eq [System.Formats.Tar.TarEntryType]::RegularFile -or
                     $entry.EntryType -eq [System.Formats.Tar.TarEntryType]::V7RegularFile) {
+                    $null = $AllLayerFiles.Add($entryPath)
                     $Files[$entryPath] = $entry.Length
                     if ($CapturedPaths.Contains($entryPath)) {
                         $ms = [IO.MemoryStream]::new()
@@ -385,18 +390,21 @@ $forbiddenKeyNames = [Collections.Generic.HashSet[string]]::new([StringComparer]
 if ($signingConfig.KeyFileName) {
     $null = $forbiddenKeyNames.Add($signingConfig.KeyFileName)
 }
-if ($frameworkViewsEnabled) {
+$shouldEvaluateProjects = $frameworkViewsEnabled -or ($docfxConfigObj -is [System.Collections.IDictionary] -and $docfxConfigObj.ContainsKey('metadata'))
+if ($shouldEvaluateProjects) {
     $evaluation = Get-EvaluatedDocfxProjects `
         -DocfxConfigPath $docfxConfigPath `
         -SigningConfig $signingConfig `
         -WorkspaceRoot $workspaceRootFull `
-        -FrameworkViewsEnabled $true
-    $expectedTfms = @($evaluation.TargetFrameworks)
-    if ($expectedTfms.Count -eq 0) {
-        throw "No target frameworks were discovered from MSBuild evaluation of '$docfxConfigPath'; an empty expected framework inventory cannot pass multi-framework validation."
-    }
+        -FrameworkViewsEnabled $frameworkViewsEnabled
     foreach ($keyPath in $evaluation.SigningKeyPaths) {
         $null = $forbiddenKeyNames.Add((Split-Path -Leaf $keyPath))
+    }
+    if ($frameworkViewsEnabled) {
+        $expectedTfms = @($evaluation.TargetFrameworks)
+        if ($expectedTfms.Count -eq 0) {
+            throw "No target frameworks were discovered from MSBuild evaluation of '$docfxConfigPath'; an empty expected framework inventory cannot pass multi-framework validation."
+        }
     }
 }
 
@@ -509,6 +517,7 @@ foreach ($pm in $platformManifests) {
     }
     $manifestDoc = [Text.Encoding]::UTF8.GetString($blobs[$mBlobKey]) | ConvertFrom-Json -AsHashtable
     $files = @{}
+    $allLayerFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $fileContents = @{}
 
     foreach ($layer in @($manifestDoc['layers'])) {
@@ -523,11 +532,12 @@ foreach ($pm in $platformManifests) {
             -LayerBytes $blobs[$layerKey] `
             -MediaType ([string]$layer['mediaType']) `
             -Files $files `
+            -AllLayerFiles $allLayerFiles `
             -FileContents $fileContents `
             -CapturedPaths $capturedPaths
     }
 
-    foreach ($filePath in $files.Keys) {
+    foreach ($filePath in $allLayerFiles) {
         $leafName = [IO.Path]::GetFileName($filePath)
         if ($leafName.EndsWith('.snk', [StringComparison]::OrdinalIgnoreCase) -or $forbiddenKeyNames.Contains($leafName)) {
             $errors.Add("${manifestLabel}: private signing key '$filePath' must not be packaged in the runtime image.")

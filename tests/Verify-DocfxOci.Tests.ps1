@@ -9,6 +9,13 @@ Describe 'DocFX OCI archive content verification' {
             }
         }
 
+        function docker {
+            if ($args[0] -eq 'run') {
+                $global:LASTEXITCODE = 0
+                @{ Results = @(@{ rel = 'src/App/App.csproj'; Properties = $state.MsbuildProperties }) } | ConvertTo-Json -Depth 10
+            }
+        }
+
         function zstd {
             $outIndex = [Array]::IndexOf($args, '-o') + 1
             $inFile = $args[$outIndex - 2]
@@ -262,7 +269,7 @@ server {
         Set-Content -LiteralPath $keyPath -Value 'secret'
         $state.MsbuildProperties.SignAssembly = 'true'
         $state.MsbuildProperties.SkipSignAssembly = 'false'
-        $state.MsbuildProperties.AssemblyOriginatorKeyFile = $keyPath
+        $state.MsbuildProperties.AssemblyOriginatorKeyFile = '/docfx-source/app.snk'
 
         Set-Content -LiteralPath "$workspace/.docfx/run-actions.manifest.json" -Value @'
 {
@@ -313,7 +320,7 @@ server {
         # Simulate CI=true evaluating SignAssembly=true with an absent key on an unsigned v1 caller.
         $state.MsbuildProperties.SignAssembly = 'true'
         $state.MsbuildProperties.SkipSignAssembly = 'false'
-        $state.MsbuildProperties.AssemblyOriginatorKeyFile = Join-Path $workspace 'not-downloaded.snk'
+        $state.MsbuildProperties.AssemblyOriginatorKeyFile = '/docfx-source/not-downloaded.snk'
         Set-Content -LiteralPath "$workspace/.docfx/docfx.json" -Value '{"metadata":[{"src":[{"src":"../src","files":["App/App.csproj"]}],"dest":"api"}],"build":{"postProcessors":["ExtractSearchIndex"]}}'
         $singleLayer = New-TarBytes -Entries (New-ValidSiteFiles -IncludeSearch -SingleView)
         New-OciArchive -Path $archivePath -Platforms @(
@@ -407,6 +414,32 @@ server {
             )
             { & $verifyScript -ArchivePath $archivePath -WorkspaceRoot $workspace -DocfxConfig '.docfx/docfx.json' -FrameworkViews 'true' -ErrorAction SilentlyContinue } | Should -Throw '*failed*'
         }
+    }
+
+    It 'rejects signing keys deleted in a later layer and non-.snk keys in legacy mode' {
+        # Issue 1: Key added in an earlier layer and whited-out in a later layer must still be rejected.
+        $earlierLayer = New-TarBytes -Entries @{ 'usr/share/nginx/html/aws.snk' = 'secret'; 'usr/share/nginx/html/index.html' = 'ok' }
+        $deleteLayer = New-TarBytes -Entries @{ 'usr/share/nginx/html/.wh.aws.snk' = '' }
+        New-OciArchive -Path $archivePath -Platforms @(
+            @{ Platform = 'linux/amd64'; Layers = @(
+                @{ MediaType = 'application/vnd.oci.image.layer.v1.tar'; Bytes = $earlierLayer }
+                @{ MediaType = 'application/vnd.oci.image.layer.v1.tar'; Bytes = $deleteLayer }
+            ) }
+            @{ Platform = 'linux/arm64'; Layers = @(
+                @{ MediaType = 'application/vnd.oci.image.layer.v1.tar'; Bytes = $earlierLayer }
+                @{ MediaType = 'application/vnd.oci.image.layer.v1.tar'; Bytes = $deleteLayer }
+            ) }
+        )
+        { & $verifyScript -ArchivePath $archivePath -WorkspaceRoot $workspace -DocfxConfig '.docfx/docfx.json' -FrameworkViews 'false' -ErrorAction SilentlyContinue } | Should -Throw '*failed with 2 error*'
+
+        # Issue 2: Non-.snk AssemblyOriginatorKeyFile configured on project must be rejected in legacy mode without signing-key-path.
+        $state.MsbuildProperties.AssemblyOriginatorKeyFile = 'signing.key'
+        $customKeyLayer = New-TarBytes -Entries @{ 'usr/share/nginx/html/signing.key' = 'secret' }
+        New-OciArchive -Path $archivePath -Platforms @(
+            @{ Platform = 'linux/amd64'; Layers = @(@{ MediaType = 'application/vnd.oci.image.layer.v1.tar'; Bytes = $customKeyLayer }) }
+            @{ Platform = 'linux/arm64'; Layers = @(@{ MediaType = 'application/vnd.oci.image.layer.v1.tar'; Bytes = $customKeyLayer }) }
+        )
+        { & $verifyScript -ArchivePath $archivePath -WorkspaceRoot $workspace -DocfxConfig '.docfx/docfx.json' -FrameworkViews 'false' -ErrorAction SilentlyContinue } | Should -Throw '*failed with 2 error*'
     }
 
     It 'rejects malformed run-action manifests and missing run-action assets' {
