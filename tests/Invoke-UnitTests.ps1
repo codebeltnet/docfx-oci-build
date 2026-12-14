@@ -7,11 +7,18 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module Pester -RequiredVersion 5.7.1
 $configuration = New-PesterConfiguration
-$configuration.Run.Path = "$PSScriptRoot/Build-DocfxOci.Tests.ps1"
+$configuration.Run.Path = @(
+    "$PSScriptRoot/Build-DocfxOci.Tests.ps1"
+    "$PSScriptRoot/Verify-DocfxOci.Tests.ps1"
+)
 $configuration.Run.PassThru = $true
 $configuration.Output.Verbosity = 'Detailed'
 $configuration.CodeCoverage.Enabled = $true
-$configuration.CodeCoverage.Path = (Resolve-Path "$PSScriptRoot/../scripts/build-docfx-oci.ps1").Path
+$configuration.CodeCoverage.Path = @(
+    (Resolve-Path "$PSScriptRoot/../scripts/DocfxOciCommon.ps1").Path
+    (Resolve-Path "$PSScriptRoot/../scripts/build-docfx-oci.ps1").Path
+    (Resolve-Path "$PSScriptRoot/../scripts/verify-docfx-oci.ps1").Path
+)
 $configuration.CodeCoverage.OutputPath = $CoverageOutputPath
 $configuration.CodeCoverage.CoveragePercentTarget = 100
 
